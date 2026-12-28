@@ -1,6 +1,6 @@
 # TorrStream-AndroidServer
 
-Сервер TorrStream на Android-телефоне: TorrServer + сервер TorrStream (Node) + ffmpeg.
+Сервер TorrStream на Android-телефоне: TorrServer + сервер TorrStream.
 Телевизоры (Vidaa и др.) в той же Wi-Fi сети подключаются к `http://<IP телефона>:3000`.
 
 ## Сборка
@@ -11,11 +11,16 @@
 версия. Подпись — секреты `KEYSTORE_B64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`.
 
 **Код сервера** лежит в `server/`: `TorrStream-android-server.zip` и `version.json`
-(версия, sha256). Свой код сервера в архиве минифицирован (esbuild) — исходники
-закрытые; открытые библиотеки (node_modules) — как есть. Его берут и сборка, и кнопка «Обновить сервер» в приложении
+(версия, sha256). Внутри:
+- `rust/arm64`, `rust/armv7` — сервер 2.x из релиза [cash94/TorrStream](https://github.com/cash94/TorrStream);
+- `server.js` — запускает его (`tools/launcher.js`);
+- `node/` — сервер на Node: включается сам, если сборка 2.x на устройстве не запустилась.
+
+Архив берут и сборка, и кнопка «Обновить сервер» в приложении
 (`raw.githubusercontent.com/.../main/server/`). Обновить его — на машине с исходниками
-сервера (закрытый `cash94/TorrStream`):
-`python tools/fetch-binaries.py --server-src C:/videoloop-server`, затем коммит `server/`.
+сервера и скачанными из релиза сборками `TorrStream-android-*`:
+`python tools/fetch-binaries.py --server-src C:/TorrStream --rust-dist <папка сборок> --no-ffmpeg`,
+затем коммит `server/`.
 
 **Локально:**
 1. FFmpeg под Android (NDK, bionic) — workflow `ffmpeg.yml` (Actions → ffmpeg → Run),
@@ -38,3 +43,10 @@
 
 `files/server.bin` — запустить вместо встроенного сервера; `files/server.args` и
 `files/server.env` — дополнительные аргументы и переменные (через `adb shell run-as`).
+
+## Лицензия
+
+Код приложения — [MIT](LICENSE). В APK и архиве сервера есть сторонние части со своими
+лицензиями: Node.js и библиотеки из Termux, FFmpeg (LGPL 2.1+), пакеты npm (тексты лежат в
+`node/node_modules`), библиотеки сервера 2.x —
+[THIRD-PARTY-LICENSES.txt](https://github.com/cash94/TorrStream/blob/main/THIRD-PARTY-LICENSES.txt).

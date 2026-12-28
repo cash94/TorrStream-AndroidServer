@@ -1,14 +1,15 @@
 """
 Готовит всё, что едет в APK, кроме Node (его кладёт tools/fetch-node.py):
 
-  python tools/fetch-binaries.py [--server-src C:/videoloop-server]
+  python tools/fetch-binaries.py [--server-src C:/TorrStream --rust-dist <папка сборок>]
 
-- код сервера TorrStream: server.js, lib/, routes/… (минифицированные esbuild —
-  исходники сервера закрытые, а архив лежит в открытом репозитории) и рабочие
-  зависимости (npm ci --omit=dev) — архивом server/TorrStream-android-server.zip в этом
+- сервер TorrStream: rust/<процессор>/torrstream (сборки TorrStream-android-* из релиза
+  cash94/TorrStream), server.js — запускающий их tools/launcher.js, и node/ — сервер на
+  Node (server.js, lib/, routes/… и рабочие зависимости) на случай, если сборка на
+  устройстве не запустится, — архивом server/TorrStream-android-server.zip в этом
   репозитории, рядом server/version.json (версия, sha256). Его же берёт кнопка
   «Обновить сервер» (ServerUpdater) и CI. С --server-src архив собирается заново
-  из исходников (закрытый cash94/TorrStream), без него — берётся уже лежащий.
+  из исходников (cash94/TorrStream), без него — берётся уже лежащий.
   В APK он едет как app/src/main/assets/server.zip; приложение распаковывает его
   при первом запуске новой версии и запускает node server.js;
 - ffmpeg и ffprobe: сборка NDK под bionic из релиза ffmpeg-<версия> этого репозитория
@@ -41,7 +42,9 @@ ESBUILD_VERSION = '0.28.2'
 ABIS = ['arm64-v8a', 'armeabi-v7a', 'x86_64']
 # Что из исходников сервера нужно для запуска (как scripts в package.json → pkg)
 SERVER_FILES = ['server.js', 'module-loader.js', 'windows-pause.js', 'package.json', 'package-lock.json']
-SERVER_DIRS = ['lib', 'middleware', 'services', 'routes', 'workers']
+SERVER_DIRS = ['lib', 'middleware', 'services', 'routes', 'workers', 'admin']
+# Сборки сервера 2.x: папка в архиве → файл из релиза
+RUST = {'arm64': 'TorrStream-android-arm64', 'armv7': 'TorrStream-android-armv7'}
 
 
 def github_token():
@@ -65,9 +68,10 @@ def github_get(url, token, binary=False):
         return r.read()
 
 
-def bundle_server(src):
-    stage = os.path.join(WORK, 'server')
-    shutil.rmtree(stage, ignore_errors=True)
+def bundle_server(src, rust_dist):
+    top = os.path.join(WORK, 'server')
+    shutil.rmtree(top, ignore_errors=True)
+    stage = os.path.join(top, 'node')
     os.makedirs(stage)
     for f in SERVER_FILES:
         path = os.path.join(src, f)
@@ -76,7 +80,8 @@ def bundle_server(src):
             shutil.copy2(path, stage)
     for d in SERVER_DIRS:
         shutil.copytree(os.path.join(src, d), os.path.join(stage, d))
-    version = minify_server(stage)
+    minify_server(stage)
+    version = bundle_rust(top, src, rust_dist)
     # С lock-файлом — ровно те версии, что в нём; без него — по package.json
     cmd = 'ci' if os.path.exists(os.path.join(stage, 'package-lock.json')) else 'install'
     print(f'== npm {cmd} --omit=dev')
@@ -84,10 +89,10 @@ def bundle_server(src):
                    cwd=stage, check=True, shell=(os.name == 'nt'))
     os.makedirs(SERVER_DIR, exist_ok=True)
     with zipfile.ZipFile(SERVER_ZIP, 'w', zipfile.ZIP_DEFLATED) as z:
-        for base, _, files in sorted(os.walk(stage)):
+        for base, _, files in sorted(os.walk(top)):
             for f in sorted(files):
                 full = os.path.join(base, f)
-                z.write(full, os.path.relpath(full, stage).replace(os.sep, '/'))
+                z.write(full, os.path.relpath(full, top).replace(os.sep, '/'))
     data = open(SERVER_ZIP, 'rb').read()
     info = {
         'version': version,
@@ -101,17 +106,26 @@ def bundle_server(src):
     print(f'== server/TorrStream-android-server.zip: {len(data) // 1024} КБ, {info["version"]}')
 
 
+def bundle_rust(top, src, dist):
+    """Сборки сервера 2.x и запуск. Версию приложение читает из первой строки server.js"""
+    config = open(os.path.join(src, 'rust', 'app', 'src', 'config.rs'), encoding='utf-8').read()
+    version = re.search(r'pub const VERSION: &str = "([^"]+)"', config).group(1)
+    for cpu, name in RUST.items():
+        os.makedirs(os.path.join(top, 'rust', cpu))
+        shutil.copyfile(os.path.join(dist, name), os.path.join(top, 'rust', cpu, 'torrstream'))
+    shutil.copy2(os.path.join(src, 'THIRD-PARTY-LICENSES.txt'), top)
+    launcher = open(os.path.join(ROOT, 'tools', 'launcher.js'), encoding='utf-8').read()
+    with open(os.path.join(top, 'server.js'), 'w', encoding='utf-8', newline='\n') as f:
+        f.write(f"// '{version}'\n" + launcher)
+    return version
+
+
 def minify_server(stage):
     """
     Свой код сервера — в минифицированном виде (esbuild): без комментариев, локальные
-    имена сокращены. Архив лежит в открытом репозитории и в APK, а исходники сервера
-    закрытые. Раскладка файлов та же — пути воркеров, require и __dirname не меняются;
-    node_modules (открытые библиотеки) не трогаем. Возвращает версию сервера.
+    имена сокращены, архив меньше. Раскладка файлов та же — пути воркеров, require и __dirname не меняются;
+    node_modules (открытые библиотеки) не трогаем.
     """
-    server_js = os.path.join(stage, 'server.js')
-    # Версия — из первой строки server.js, как её показывает приложение
-    m = re.search(r"'([^']+)'", open(server_js, encoding='utf-8').readline())
-    version = m.group(1) if m else None
     files = [os.path.relpath(os.path.join(base, f), stage)
              for base, _, names in os.walk(stage) for f in names if f.endswith('.js')]
     print(f'== esbuild --minify: {len(files)} файлов')
@@ -120,12 +134,6 @@ def minify_server(stage):
                     '--legal-comments=none', '--charset=utf8', '--log-level=warning',
                     '--outdir=.', '--outbase=.', '--allow-overwrite'],
                    cwd=stage, check=True, shell=(os.name == 'nt'))
-    # После минификации первая строка — уже не `const version = '…'`, а приложение
-    # (ServerUpdater.currentVersion) берёт версию именно из первой строки server.js
-    body = open(server_js, encoding='utf-8').read()
-    with open(server_js, 'w', encoding='utf-8') as f:
-        f.write(f"// '{version}'\n" + body)
-    return version
 
 
 def copy_server_to_assets():
@@ -151,13 +159,19 @@ def fetch_ffmpeg(tag, abi, token):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--server-src', help='собрать server/ заново из исходников сервера TorrStream')
+    ap.add_argument('--rust-dist', help='папка со сборками TorrStream-android-* (нужна с --server-src)')
+    ap.add_argument('--no-ffmpeg', action='store_true', help='только server/, без ffmpeg для APK')
     ap.add_argument('--abi', choices=ABIS, action='append', help='только эти ABI (по умолчанию все)')
     ap.add_argument('--ffmpeg-tag', default='ffmpeg-8.0', help='релиз с ffmpeg (workflow ffmpeg.yml)')
     args = ap.parse_args()
     os.makedirs(WORK, exist_ok=True)
     if args.server_src:
-        bundle_server(args.server_src)
+        if not args.rust_dist:
+            sys.exit('вместе с --server-src нужен --rust-dist')
+        bundle_server(args.server_src, args.rust_dist)
     copy_server_to_assets()
+    if args.no_ffmpeg:
+        return
     token = github_token()
     for abi in args.abi or ABIS:
         os.makedirs(os.path.join(JNI, abi), exist_ok=True)
